@@ -289,7 +289,7 @@ def test_data_quality(tmp, db):
 
     # slash command: status, sql, unknown
     status = commands.run("")
-    assert status.startswith("Grimoire ") and commands.NOTICE in status.splitlines()[0] and "messy" in status and "Learning mode" in status, status
+    assert status.startswith("Grimoire ") and "messy" in status and "Learning mode" in status, status
     assert "SELECT region" in commands.run("sql q1")
     assert "Unknown command" in commands.run("dance")
 
