@@ -242,9 +242,11 @@ The model gets these tools: `grimoire_attach`, `grimoire_profile`, `grimoire_que
 ## What it can access, and what it stores
 
 - **Files:** only the files you or the model name, read only. Inside DuckDB, all other file access, network access, extension loading and setting changes are off and locked.
-- **Private folders:** files in `~/.hermes`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker` and `~/Library` are refused (iCloud Drive and other cloud folders in `~/Library` are allowed). To allow them, set `plugins.entries.grimoire.settings.allow_private_folders: true`.
+- **Hermes' own files are always refused:** the Hermes home of every profile (settings, sessions, memory, credentials) and every file Hermes' own read check blocks, such as `.env` files. Files sent to you in chat are allowed: they arrive in the profile's document cache. Every rebuild checks each file again, so a link or a new file in an attached folder cannot open them later.
+- **Private folders:** files in `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker` and `~/Library` are refused (iCloud Drive and other cloud folders in `~/Library` are allowed). To allow them, set `plugins.entries.grimoire.settings.allow_private_folders: true`.
+- **`/grimoire` on a shared gateway:** `/grimoire` reads saved results back. To keep it to local sessions and named senders, set `restrict_commands: true` and `command_senders: ["telegram:123456"]` (platform:user ID) under `plugins.entries.grimoire.settings`.
 - **Your files never change.** Merge rules apply inside Grimoire only.
-- **SQLite files** are copied to a temporary folder as CSV, once per file version, and loaded into DuckDB from there.
+- **SQLite files** are copied to a temporary folder as CSV, once per file version, and loaded into DuckDB from there. The copy is deleted when you forget the file and when Hermes exits.
 - **Reports** are written to `~/.hermes/plugin-data/grimoire/reports/` only when you run `/grimoire report`.
 - **Stored in** `~/.hermes/plugin-data/grimoire/data.db`: file paths, column types and profiles, your column notes, merge rules, settings, the first 20 malformed lines of each file, and every query with up to 200 result rows and the question that led to it. Delete with `/grimoire forget`, `clear history` or `reset confirm`. Hermes keeps its own chat history, which also contains tool results.
 - **Network:** none. Your model provider sees what the model sees, as with any Hermes tool.

@@ -50,8 +50,58 @@ _PRIVATE = (".hermes", ".ssh", ".gnupg", ".aws", ".config", ".kube", ".docker", 
 _PRIVATE_OK = ("Library/Mobile Documents", "Library/CloudStorage")  # iCloud Drive, Dropbox and similar
 
 
+HERMES = "Hermes"  # private_folder's answer for Hermes' own files: allow_private_folders does not open them
+
+
+def _hermes_api():
+    """(Hermes' read check, its home folders, the inbound document cache folder), or None outside Hermes."""
+    try:
+        from agent.file_safety import get_read_block_error
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+    except ImportError:
+        return None
+
+    def documents():
+        try:
+            from gateway.platforms.base import get_document_cache_dir
+            return get_document_cache_dir()
+        except Exception:
+            return None  # no opening: files sent in chat are then refused too
+
+    return get_read_block_error, (get_hermes_home, get_default_hermes_root), documents
+
+
+def _inside(real, folder):
+    folder = os.path.realpath(str(folder)).casefold()  # casefold: ~/.HERMES is ~/.hermes on macOS
+    real = real.casefold()
+    return real == folder or real.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def hermes_verdict(real_path):
+    """True when Hermes refuses the path: its own read check (credential stores, device files, .env files), or the
+    Hermes home and root (every profile, sessions, memory). False for the active profile's inbound document cache,
+    where files sent in chat arrive. None for any other path, and outside Hermes. A failing check refuses."""
+    api = _hermes_api()
+    if api is None:
+        return None
+    read_error, homes, documents = api
+    try:
+        if read_error(str(real_path)):
+            return True
+        real = os.path.realpath(real_path)
+        if not any(_inside(real, home()) for home in homes):
+            return None
+        cache = documents()
+        return not (cache and _inside(real, cache))
+    except Exception:
+        return True
+
+
 def private_folder(real_path, home=None):
-    """The private folder that holds real_path, or None."""
+    """The private folder that holds real_path, HERMES for Hermes' own files, or None."""
+    verdict = hermes_verdict(real_path)
+    if verdict is not None:
+        return HERMES if verdict else None
     home = os.path.realpath(home or os.path.expanduser("~"))
     try:
         rel = Path(os.path.realpath(real_path)).relative_to(home)
@@ -65,6 +115,9 @@ def private_folder(real_path, home=None):
 
 
 def private_error(folder):
+    if folder == HERMES:
+        return ("Grimoire does not open this file: Hermes protects it, or it is in Hermes' own folders, which hold "
+                "its settings, sessions and credentials. Copy the data file to another folder first.")
     return (f"Grimoire does not open files in ~/{folder}, which holds private app data or "
             "credentials. Copy the file to another folder, or ask the user to set "
             "plugins.entries.grimoire.settings.allow_private_folders: true.")
@@ -96,3 +149,31 @@ def check(tool_name, args, cwd=None, limit_kb=DEFAULT_LIMIT_KB):
             f"grimoire_query. Path: {path}"
         ),
     }
+
+
+def command_allowed(restrict, senders, context):
+    """May this caller run /grimoire, which reads saved results back? Always, unless restrict_commands is on.
+    Then a local session (CLI, TUI, desktop: no sender) may, and a messaging sender only when command_senders
+    lists it as platform:user_id. A Hermes that does not say who sent the command is refused."""
+    if not restrict or str(restrict).strip().lower() in ("false", "no", "off", "0"):
+        return True
+    if "source" not in context:
+        return False
+    source = context["source"]
+    if source is None:
+        return True
+    platform = getattr(source, "platform", None)
+    platform = str(getattr(platform, "value", platform) or "").strip().lower()
+    if platform == "local":
+        return True
+    user = str(getattr(source, "user_id", None) or "").strip()
+    if isinstance(senders, str):
+        senders = senders.split(",")
+    allowed = set()
+    for item in senders if isinstance(senders, (list, tuple, set)) else ():
+        name, _, uid = str(item).strip().partition(":")
+        allowed.add(f"{name.strip().lower()}:{uid.strip()}")
+    return bool(platform and user) and f"{platform}:{user}" in allowed
+
+
+COMMAND_REFUSED = "Only a local session or a sender listed in command_senders can use /grimoire here."

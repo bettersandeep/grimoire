@@ -8,6 +8,7 @@ Safety model:
 - Only read statements are accepted, results are capped, and slow queries are interrupted.
 """
 
+import atexit
 import csv
 import datetime
 import decimal
@@ -119,6 +120,28 @@ def is_many(path):
     return os.path.isdir(path) or any(ch in str(path) for ch in "*?[")
 
 
+# SQLite files are exported to plaintext CSV in temp folders; the ones still there go when the process exits.
+_EXPORTS = set()
+
+
+def _drop_export(folder):
+    shutil.rmtree(folder, ignore_errors=True)
+    _EXPORTS.discard(folder)
+
+
+@atexit.register
+def _drop_all_exports():
+    for folder in list(_EXPORTS):
+        _drop_export(folder)
+
+
+def _refuse_private(real, allow_private):
+    """EngineError for a file in a private folder; allow_private never opens Hermes' own files."""
+    folder = guard.private_folder(real)
+    if folder and (folder == guard.HERMES or not allow_private):
+        raise EngineError(guard.private_error(folder))
+
+
 def files_of(path):
     """The data files behind a path: itself, the data files in a folder, or a glob's matches."""
     if os.path.isdir(path):
@@ -162,6 +185,7 @@ class Engine:
         self._sqlite = {}   # (path, mtime, size) -> (temp folder, exported tables) for SQLite files
         self._unfinished = set()  # file versions whose type read timed out
         self._left_out = {}       # dataset -> why the last rebuild could not open it
+        self._allow_private = False  # the last attach's setting; every rebuild checks each file again with it
         self._con = None
         # ponytail: one lock for all sessions; per-connection cursors if gateway concurrency hurts.
         self._lock = threading.RLock()
@@ -180,12 +204,14 @@ class Engine:
         Files in private folders (credentials, app data) are refused unless allow_private; every file a
         folder or pattern expands to is checked, after links are resolved."""
         real, kind, dataset = self._check(path, name, allow_private)
+        self._allow_private = allow_private
         return self._add(real, kind, dataset, merges, path)
 
     def attach_all(self, items, allow_private=False):
         """Open many saved files with one rebuild, after a restart. items: [(path, name, merges)].
         A file that is gone or broken is left out, and every other file still opens."""
         with self._lock:
+            self._allow_private = allow_private
             for path, name, merges in items:
                 try:
                     real, kind, dataset = self._check(path, name, allow_private)
@@ -201,9 +227,7 @@ class Engine:
         expanded = os.path.expanduser(str(path))
         real = os.path.realpath(expanded)
         if is_many(expanded):
-            folder = guard.private_folder(real)  # the pattern's own folder first: do not say if files match in there
-            if folder and not allow_private:
-                raise EngineError(guard.private_error(folder))
+            _refuse_private(real, allow_private)  # the pattern's own folder first: do not say if files match in there
             try:
                 files = files_of(real)
             except PermissionError as exc:
@@ -211,16 +235,12 @@ class Engine:
             if not files:
                 raise EngineError(f"No data files match {expanded}.")
             for f in files:
-                folder = guard.private_folder(f)
-                if folder and not allow_private:
-                    raise EngineError(guard.private_error(folder))
+                _refuse_private(f, allow_private)
             kinds = {kind_of(f) for f in files}
             if len(kinds) != 1 or None in kinds or "sqlite" in kinds:
                 raise EngineError("A folder or pattern must hold files of one kind: all CSV, all JSON or all Parquet.")
             return real, kinds.pop(), dataset_name(expanded, name)
-        folder = guard.private_folder(real)  # before any file test: the answer must not say whether it exists
-        if folder and not allow_private:
-            raise EngineError(guard.private_error(folder))
+        _refuse_private(real, allow_private)  # before any file test: the answer must not say whether it exists
         try:
             os.stat(real)
         except PermissionError as exc:
@@ -342,22 +362,29 @@ class Engine:
         con.execute("SET enable_external_access = false")
         con.execute("SET lock_configuration = true")
         self._opened = {name: _file_key(path) for name, (path, _kind) in self._sources.items() if name in tables}
+        in_use = {path for path, _kind in self._sources.values()}
+        for key in [k for k in self._sqlite if k[0] not in in_use]:  # forgotten or left out: no plaintext copy stays
+            _drop_export(self._sqlite.pop(key)[0])
         old, self._con, self._tables = self._con, con, tables
         if old is not None:
             old.close()
 
     def _open(self, con, dataset, path, kind, merges):
         """Create one dataset's tables or view in con. Returns (table references, files a query may read)."""
+        # A folder or pattern can match new files since attach, and a link can point somewhere else now.
+        for f in files_of(path):
+            _refuse_private(f, self._allow_private)
         if kind == "sqlite":
             key = _file_key(path)
             if key not in self._sqlite:  # export once per file version; every rebuild only reloads the CSVs
                 for old in [k for k in self._sqlite if k[0] == path]:  # an older version of this file
-                    shutil.rmtree(self._sqlite.pop(old)[0], ignore_errors=True)
+                    _drop_export(self._sqlite.pop(old)[0])
                 folder = tempfile.mkdtemp(prefix="grimoire-sqlite-")
+                _EXPORTS.add(folder)
                 try:
                     self._sqlite[key] = (folder, _export_sqlite(path, folder))
                 except Exception:
-                    shutil.rmtree(folder, ignore_errors=True)
+                    _drop_export(folder)
                     raise
             refs = _load_sqlite(con, dataset, self._sqlite[key][1])
             for ref in refs:
