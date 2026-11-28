@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != HERE]  # our tools.py must not hide Hermes' tools
 sys.path.insert(0, str(HERE.parent))
 pkg = importlib.import_module(HERE.name)
 commands, engine, guard, learning, schemas, store, tools, verify = (
@@ -124,6 +125,7 @@ def test_wrong_rows():
 def make_env():
     """(folder, database) that all tests share, in file order: a small CSV, a file the tests must not read,
     and a SQLite file. pytest gets them through conftest.py."""
+    guard._hermes_api = lambda: None  # the same answers on any machine; test_hermes_folders stubs Hermes itself
     tmp = Path(tempfile.mkdtemp())
     (tmp / "sales.csv").write_text("region,amount,day\nNorth,100,2026-01-01\nSouth,250,2026-01-02\nNorth,50,2026-01-03\n")
     (tmp / "secret.csv").write_text("x\n1\n")
@@ -1053,6 +1055,59 @@ def test_security(tmp, db):
     for pattern in (str(Path.home() / ".ssh" / "*.csv"), str(Path.home() / ".SSH" / "no_such_*.parquet"), "~/.hermes",
                     str(Path.home() / ".gnupg") + "/"):
         assert "does not open files in ~/." in call(tools.attach, path=pattern).get("error", ""), pattern
+
+
+def test_hermes_folders(tmp, db):
+    """Hermes' own folders stay closed, also with allow_private_folders, except the folder files sent in chat
+    arrive in. Every rebuild checks each file again, and a broken Hermes check refuses."""
+    from types import SimpleNamespace as NS
+    root = Path(tempfile.mkdtemp())
+    home = root / "profiles" / "work"
+    docs = home / "cache" / "documents"
+    docs.mkdir(parents=True)
+    for f in (docs / "sent.csv", home / "sessions.csv", tmp / "env_like.csv"):
+        f.write_text("a\n1\n")
+    blocks = lambda p: "blocked" if p.endswith("env_like.csv") else None
+    api = lambda: (blocks, (lambda: home, lambda: root), lambda: docs)
+    old = guard._hermes_api
+    guard._hermes_api = api
+    try:
+        tools.setup(db=db, eng=None)
+        for allow in (False, True):
+            tools.configure(allow_private_folders=allow)
+            for f in (home / "sessions.csv", root / "auth.csv", tmp / "env_like.csv", str(home / "*.csv")):
+                assert "Hermes' own folders" in call(tools.attach, path=str(f)).get("error", ""), (allow, f)
+        tools.configure(allow_private_folders=False)
+        assert "error" not in call(tools.attach, path=str(docs / "sent.csv"))  # a file sent in chat opens
+        # a link planted in an attached folder after attach: the next rebuild leaves the dataset out
+        eng, folder = engine.Engine(), tmp / "linked"
+        folder.mkdir()
+        (folder / "a.csv").write_text("a\n1\n")
+        eng.attach(str(folder))
+        os.symlink(home / "sessions.csv", folder / "b.csv")
+        eng.attach(str(tmp / "sales.csv"))
+        assert "linked" not in eng.datasets and "Hermes" in eng._left_out["linked"], eng._left_out
+        # a broken Hermes check refuses
+        guard._hermes_api = lambda: (lambda p: 1 / 0, (), lambda: None)
+        assert guard.private_folder(str(tmp / "sales.csv")) == guard.HERMES
+    finally:
+        guard._hermes_api = old
+        tools.configure(allow_private_folders=False)
+    # the plaintext CSV copy of a SQLite file goes when the file is forgotten
+    eng = engine.Engine()
+    name, _kind = eng.attach(str(tmp / "shop.db"))
+    export = next(iter(eng._sqlite.values()))[0]
+    assert os.path.isdir(export) and export in engine._EXPORTS
+    eng.forget(name)
+    assert not os.path.exists(export) and export not in engine._EXPORTS
+    # restrict_commands: local sessions and listed senders only; a Hermes that names no sender is refused
+    sender = lambda platform, user: {"source": NS(platform=NS(value=platform), user_id=user)}
+    ok = guard.command_allowed
+    assert ok(False, [], {}) and ok("false", [], sender("telegram", "9"))
+    assert ok(True, [], {"source": None}) and ok(True, [], sender("local", ""))
+    assert not ok(True, [], {}) and not ok(True, ["telegram:42"], sender("telegram", "9"))
+    assert ok(True, ["telegram:42"], sender("telegram", "42")) and ok(True, "Telegram:42, discord:7", sender("discord", "7"))
+    assert not ok(True, ["telegram:42"], sender("discord", "42")) and not ok(True, ["telegram:"], sender("telegram", ""))
 
 
 def test_one_check_per_file_version(tmp, db):
