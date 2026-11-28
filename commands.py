@@ -54,6 +54,11 @@ Your main agent keeps all its tools. Grimoire never changes your settings.
 In a terminal: hermes chat -t grimoire,clarify"""
 
 
+# Appropriate Legal Notices (AGPL-3.0 section 0); NOTICE requires forks to keep the attribution.
+NOTICE = ("Based on Grimoire by Sandeep Singh - https://github.com/bettersandeep/grimoire. "
+          "AGPL-3.0, no warranty; see LICENSE and NOTICE.")
+
+
 def version():
     text = (Path(__file__).resolve().parent / "plugin.yaml").read_text(encoding="utf-8")
     m = re.search(r'^version:\s*"?([^"\n]+)"?', text, re.M)
@@ -144,7 +149,7 @@ def run(raw_args="", **kwargs):
 
 def _status(db, eng, session_id=None):
     sets = store.datasets(db)
-    lines = [f"Grimoire {version()}"]
+    lines = [f"Grimoire {version()}. {NOTICE}"]
     if sets:
         lines.append("Data files:")
         for name, path, kind in sets:

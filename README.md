@@ -284,7 +284,13 @@ hermes plugins validate . --install-deps
 The tests share one folder and one database and run in file order (`make_env` in `selftest.py`).
 CI runs them with pytest on Python 3.11 with DuckDB 1.4.2, and on Python 3.13 with DuckDB 1.5 and 2.x, with deprecation warnings as errors.
 
-MIT license.
+## License
+
+Based on Grimoire by Sandeep Singh - https://github.com/bettersandeep/grimoire
+
+Grimoire is free software under the [GNU AGPL-3.0](LICENSE), version 3 only, with one additional term under section 7(b): forks and modified versions must keep the attribution line above in `/grimoire` status and in their documentation. See [NOTICE](NOTICE).
+If you run a modified version for other people, also over a network, you must offer them its source.
+Versions 0.27.0 and earlier were released under the MIT license.
 
 ## Credits
 
