@@ -478,7 +478,21 @@ class Engine:
             if sampled:
                 raise
             source = table  # no room for the copy: read the file itself, slower but the same result
-        columns, rows, _ = self.query(f"SUMMARIZE {source}", SETUP_TIMEOUT_S)
+        try:
+            columns, rows, _ = self.query(f"SUMMARIZE {source}", SETUP_TIMEOUT_S)
+        except EngineError as exc:
+            # ponytail: DuckDB 2.0.1 cannot average a DATE after 2262-04-11 (placeholders such as 9999-12-31).
+            # Summarize those columns as TIMESTAMP and give them their type back; drop when DuckDB fixes it.
+            dates = [name for name, typ in self.schema(source) if typ == "DATE"]
+            if not dates or "Conversion Error" not in str(exc):
+                raise
+            cast = ", ".join(f"CAST({ident(n)} AS TIMESTAMP) AS {ident(n)}" for n in dates)
+            columns, rows, _ = self.query(f"SUMMARIZE SELECT * REPLACE ({cast}) FROM {source}", SETUP_TIMEOUT_S)
+            rows = [dict(zip(columns, row)) for row in rows]
+            for r in rows:
+                if r["column_name"] in dates:
+                    r.update(column_type="DATE", min=str(r["min"])[:10], max=str(r["max"])[:10])
+            return rows, source, sampled
         return [dict(zip(columns, row)) for row in rows], source, sampled
 
     def column_stats(self, table, column, typ):
