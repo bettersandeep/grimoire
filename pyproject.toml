@@ -1,12 +1,11 @@
 [project]
 name = "grimoire"
-version = "0.29.0"
+version = "0.30.0"
 description = "A Hermes Agent plugin for learning and exploring data with fewer tokens."
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    # 1.4.2 is the first release with Python 3.14 wheels (the Hermes runtime).
-    # 2.0.0 ships cp311 wheels only, so stay below 2 until that changes.
+    # 1.4.2 is the first release with Python 3.14 wheels (Hermes runtime); 2.x works on Python 3.11-3.13.
     "duckdb>=1.4.2,<3",
 ]
 
