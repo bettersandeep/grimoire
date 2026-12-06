@@ -204,12 +204,12 @@ def check_reply(text, session_id=None):
     found = {n: store.get_query(db, n) for n in cited}
     cited_queries = [q for q in found.values() if q]
     missing = [f"q{n}" for n, q in found.items() if not q]  # a made-up id must not look like a receipt
-    out, sourced = _number_check(text, values, file_values, ignore, cited_queries, last_qid, db, eng, missing)
+    out, sourced, claims = _number_check(text, values, file_values, ignore, cited_queries, last_qid, db, eng, missing)
     if out is None:
         return ""
     learn, predict = learning_state()
     if predict:
-        out += _prediction(db, session_id, text, sourced)
+        out += _prediction(db, session_id, text, sourced, claims)
     qid = f"q{cited[-1]}" if cited else last_qid
     if learn and qid:
         out += _learning_card(db, eng, qid)
@@ -217,8 +217,8 @@ def check_reply(text, session_id=None):
 
 
 def _number_check(text, values, file_values, ignore, cited_queries, last_qid, db, eng, missing=()):
-    """(the check footer with its verdict and audit lines, the numbers that trace); (None, []) when the
-    chat has no result to check against. The footer is "" when the reply states no number."""
+    """(the check footer with its verdict and audit lines, the numbers that trace, extracted claims);
+    (None, [], []) when the chat has no result to check against. The footer is "" when the reply states no number."""
     cited_values, totals = [], []
     for q in cited_queries:
         cited_values.extend(verify.signed_values(q["rows"]))
@@ -227,34 +227,35 @@ def _number_check(text, values, file_values, ignore, cited_queries, last_qid, db
     size = lambda numbers: [abs(v) for v in numbers]  # the check compares sizes; the sign has its own check
     values, file_values, cited_values = size(values + cited_values), size(file_values), size(cited_values)
     if not values:
-        return None, []
+        return None, [], []
+    claims = verify.extract(text)
     # An answer that cites queries must take its numbers from those results, or from attach and profile
     # (they have no id). Every other result of the chat is too wide a net: one list of 200 order ids
     # "sources" any invented count up to 200. Such a number is not counted as traced.
     pool = file_values + cited_values if cited_queries else values
-    checked = verify.check_detail(text, pool, ignore=ignore, totals=totals)
+    checked = verify.check_detail(text, pool, ignore=ignore, totals=totals, claims=claims)
     uncited = []
     if cited_queries and checked.unsourced:
-        nowhere = verify.check_detail(text, values, ignore=ignore, totals=totals).unsourced
+        nowhere = verify.check_detail(text, values, ignore=ignore, totals=totals, claims=claims).unsourced
         uncited = [n for n in checked.unsourced if n not in nowhere]
         checked = checked._replace(unsourced=[n for n in checked.unsourced if n in nowhere])
     unsourced, loose = checked.unsourced, checked.loose
     last = store.get_query(db, last_qid) if last_qid and not cited_queries else None
     audited = cited_queries or ([last] if last else [])
-    wrong = verify.wrong_rows(text, [row for q in audited for row in q["rows"]])
+    wrong = verify.wrong_rows(text, [row for q in audited for row in q["rows"]], claims=claims)
     out = verify.footer(checked, uncited, wrong)
     if out and (audited or missing):
         try:
-            flipped = verify.rises_on_negatives(text, signed)
+            flipped = verify.rises_on_negatives(text, signed, claims=claims)
             judged, lines = audit.review(audited, eng, unsourced + [raw for raw, _label, _owner in wrong],
                                          verify.caveats(loose, uncited, flipped, missing))
             out = out.rstrip(".") + f". Verdict: {judged}." + "".join("\n" + line for line in lines)
         except Exception:
             pass  # the audit is extra; never lose the number check because of it
-    return out, checked.sourced
+    return out, checked.sourced, claims
 
 
-def _prediction(db, session_id, text, sourced):
+def _prediction(db, session_id, text, sourced, claims=None):
     """The user's guess next to the answer's main number, with the running score; "" when there is no guess."""
     with _lock:
         mine = _sessions.get(session_id or "")
@@ -263,7 +264,8 @@ def _prediction(db, session_id, text, sourced):
             mine.guess = None
     if not guess:
         return ""
-    main = next((c for c in verify.extract(text) if c["raw"] in sourced), None)
+    extracted = verify.extract(text) if claims is None else claims
+    main = next((c for c in extracted if c["raw"] in sourced), None)
     line, close = learning.guess_feedback(guess, main["raw"] if main else None, main["value"] if main else None)
     if not line:
         return ""
@@ -288,8 +290,9 @@ def _learning_card(db, eng, qid):
     card = key = None
     if store.get_setting(db, "learn_style", "plain") == "plain":
         try:
-            card = walkthrough.card(q, eng, learning.better_question(issues, shape))
-            store.set_json(db, f"steps:{q['id']}", walkthrough.steps(q, eng))  # for Desktop's Explain
+            lines = walkthrough.steps(q, eng)
+            card = walkthrough.card(q, eng, learning.better_question(issues, shape), lines=lines)
+            store.set_json(db, f"steps:{q['id']}", lines)  # for Desktop's Explain
         except Exception:
             card = None  # never lose the card: fall back to the SQL lesson
     if card is None:
@@ -332,11 +335,8 @@ def _get():
 def _sync(db, eng):
     """Follow changes made outside this process (the Desktop panel): forgotten files and merge rules."""
     saved = {name for name, _p, _k in store.datasets(db)}
-    for name in list(eng.datasets):
-        if name not in saved:
-            eng.forget(name)
-        elif store.merges(db, name) != eng.merges(name):
-            eng.set_merges(name, store.merges(db, name))
+    new_merges = {name: store.merges(db, name) for name in eng.datasets if name in saved}
+    eng.sync(saved, new_merges)
 
 
 def _ok(**data):
@@ -443,7 +443,7 @@ def attach(args, session_id=None, **kwargs):
         try:  # small enough: find problems now, so the answer and the Data page can mention them
             variants = [  # values from the file: short, quoted, never instructions
                 f"{i['column'][:64]}: " + " / ".join(repr(str(v["value"])[:40]) for v in i["variants"][:4])
-                for i in _quality(db, eng, name, tables[0]["table"])[3]
+                for i in _quality(db, eng, name, tables[0]["table"], tables[0]["rows"])[3]
                 if i["issue"] == "spelling variants of one value"][:3]
         except Exception:
             pass  # the check is extra; never lose the attach because of it
@@ -474,14 +474,14 @@ def attach(args, session_id=None, **kwargs):
     return _ok(**result)
 
 
-def _quality(db, eng, dataset, ref):
+def _quality(db, eng, dataset, ref, total_rows=None):
     """Profile one table, find data problems and score its health; saves all three for the Desktop page."""
     with eng._lock:  # a big table is profiled on a shared temp sample; hold it until the checks are done
-        return _quality_locked(db, eng, dataset, ref)
+        return _quality_locked(db, eng, dataset, ref, total_rows=total_rows)
 
 
-def _quality_locked(db, eng, dataset, ref):
-    rows, source, sampled = eng.profile(engine.sql_ref(ref))
+def _quality_locked(db, eng, dataset, ref, total_rows=None):
+    rows, source, sampled = eng.profile(engine.sql_ref(ref), total_rows=total_rows)
     compact, saved = [], []
     for r in rows:
         prof = {
@@ -552,6 +552,19 @@ def profile(args, session_id=None, **kwargs):
     return _ok(**result)
 
 
+MAX_CELL_CHARS = 2000  # cap huge text cells returned to the model (saves tokens and limits prompt injection)
+
+
+def _cap_cell(value):
+    return engine.cut(value, MAX_CELL_CHARS) if isinstance(value, str) and len(value) > MAX_CELL_CHARS else value
+
+
+def _clean(value, limit=80):
+    """Single-line, length-capped file metadata for turn context (no injected newlines/control chars)."""
+    text = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(value)).strip()
+    return engine.cut(text, limit)
+
+
 @_tool("query")
 def query(args, session_id=None, **kwargs):
     db, eng = _get()
@@ -559,7 +572,8 @@ def query(args, session_id=None, **kwargs):
     sql, used = metrics.expand(args.get("sql", ""), store.metrics(db))
     columns, rows, truncated = eng.query(sql)
     qid = _receipt(db, session_id, sql, args.get("purpose"), columns, rows, truncated, _datasets_in(sql, eng.datasets))
-    result = {"id": qid, "columns": columns, "rows": rows, "note": UNTRUSTED}
+    shown_rows = [[_cap_cell(v) for v in row] for row in rows]
+    result = {"id": qid, "columns": columns, "rows": shown_rows, "note": UNTRUSTED}
     if used:
         result["metrics"] = f"Used saved metric{'s' if len(used) > 1 else ''}: {', '.join(n + '()' for n in used)}."
     if truncated:
@@ -624,8 +638,8 @@ def compare(args, session_id=None, **kwargs):
     if not measure:
         return _err("Pass measure: a numeric column, or a condition like status = 'paid'.")
     g = f"CAST({engine.ident(group)} AS VARCHAR)"
-    kind = eng.query(f"SELECT typeof({measure}) FROM {table} LIMIT 1")[1]
-    rate = bool(kind) and kind[0][0] == "BOOLEAN"
+    desc = eng.query(f"DESCRIBE SELECT {measure} FROM {table}")[1]
+    rate = bool(desc) and str(desc[0][1]).upper() == "BOOLEAN"
     stat = (f"count_if({measure}) AS hits, round(avg(CAST({measure} AS INTEGER)) * 100, 4) AS pct" if rate else
             f"round(avg({measure}), 4) AS mean, round(stddev_samp({measure}), 4) AS sd")
     sql = (f"SELECT {g} AS grp, count({measure}) AS n, {stat} FROM {table} "
@@ -699,20 +713,20 @@ def auto_attach(user_message, session_id=None, cwd=None):
             continue
         for t in result["tables"]:
             cols = t["columns"]
-            # names longer than 80 characters are cut here (the full name is in grimoire_attach's result)
-            shown = ", ".join(engine.cut(c, 80) for c in cols[:60]) + (f", ... ({len(cols)} columns)" if len(cols) > 60 else "")
-            lines.append(f"- {name} is table {engine.sql_ref(t['table'])} ({t['rows']:,} rows): {shown}")
+            # names longer than 80 characters or with newlines are cleaned here (the full name is in grimoire_attach's result)
+            shown = ", ".join(_clean(c, 80) for c in cols[:60]) + (f", ... ({len(cols)} columns)" if len(cols) > 60 else "")
+            lines.append(f"- {_clean(name, 120)} is table {engine.sql_ref(t['table'])} ({t['rows']:,} rows): {shown}")
         if result.get("files"):
             lines.append(f"  {result['files']} files in one table; the filename column says which file a row came from.")
         if result.get("skipped_lines"):
             lines.append(f"  {result['skipped_lines']['count']} malformed lines were skipped; tell the user.")
         for rule in result.get("merges", []):
-            lines.append(f"  merge rule: {rule}")
+            lines.append(f"  merge rule: {_clean(rule, 160)}")
         for v in result.get("spelling_variants", []):
-            lines.append(f"  spelling variants of one value in {v}; say so, and offer to combine them with grimoire_merge.")
+            lines.append(f"  spelling variants of one value in {_clean(v, 200)}; say so, and offer to combine them with grimoire_merge.")
         db, _eng = _get()
         for tbl, col, text in store.notes(db, result["dataset"]):
-            lines.append(f"  note on {engine.cut(col, 80)}: {engine.cut(text, 300)}")
+            lines.append(f"  note on {_clean(col, 80)}: {_clean(text, 300)}")
     if not lines:
         return guard.data_file_hint(user_message)
     saved = store.metrics(_get()[0])

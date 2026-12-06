@@ -42,22 +42,26 @@ report = _load("report")
 engine = _load("engine")
 builder = _load("builder")
 tools = _load("tools")
+commands = _load("commands")
 router = APIRouter()
 PAGE_ENGINES = 4  # files with an open engine on the page; the least recently used one closes first
 _engines = OrderedDict()  # dataset -> [Engine or None, its lock]
 _engines_lock = threading.Lock()  # guards the dict only; each file's work holds that file's own lock
+_inited_dbs = set()  # DB file paths already initialized; avoids DDL + write-lock on every 5s poll
 
 
 def _db():
     from plugins.plugin_storage import plugin_db  # follows the active profile on every call
     db = plugin_db("grimoire")
-    store.init(db)
+    key = store.data_dir(db) or id(db)
+    if key not in _inited_dbs:
+        store.init(db)
+        _inited_dbs.add(key)
     return db
 
 
 def _version():
-    m = re.search(r'^version:\s*"?([^"\n]+)"?', (_ROOT / "plugin.yaml").read_text(encoding="utf-8"), re.M)
-    return m.group(1) if m else "?"
+    return commands.version()
 
 
 def _merge_lines(merges):
@@ -102,28 +106,27 @@ def queries(dataset: str | None = None, limit: int = 30):
     db = _db()
     limit = max(1, min(limit, 100))
     if dataset:
-        ids = [q["id"] for q in store.queries_for(db, dataset, limit)][::-1]
+        records = store.queries_for(db, dataset, limit)[::-1]
     else:
-        ids = [f"q{i}" for i, _p, _s in store.recent_queries(db, limit)]
+        records = store.recent_query_records(db, limit)
     out = []
-    for qid in ids:
-        q = store.get_query(db, qid)
-        if q:
-            q["total_rows"] = len(q["rows"])
-            chart = report.chart_data(q)  # heatmap, histogram or scatter, from all rows; the page draws it
-            if chart:
-                q["chart"] = chart
-            q["rows"] = q["rows"][:50]
-            out.append(q)
+    for q in records:
+        q["total_rows"] = len(q["rows"])
+        chart = report.chart_data(q)  # heatmap, histogram or scatter, from all rows; the page draws it
+        if chart:
+            q["chart"] = chart
+        q["rows"] = q["rows"][:50]
+        out.append(q)
     return {"queries": out}
 
 
 @router.get("/queries/{qid}/explain")
 def explain(qid: str):
-    q = store.get_query(_db(), qid)
+    db = _db()
+    q = store.get_query(db, qid)
     if q is None:
         raise HTTPException(404, f"No query {qid}.")
-    steps = store.get_json(_db(), f"steps:{q['id']}", [])  # saved when the chat computed them (needs DuckDB)
+    steps = store.get_json(db, f"steps:{q['id']}", [])  # saved when the chat computed them (needs DuckDB)
     plain = ("In plain words:\n" + "\n".join(steps) + "\n\n") if steps else ""
     return {"id": q["id"], "text": plain + learning.explain(q["sql"], q["question"], q["columns"])}
 
@@ -158,9 +161,24 @@ def reject():
     return summary()
 
 
+def _evict_engine(name):
+    with _engines_lock:
+        entry = _engines.get(name)
+        if entry is None:
+            return
+        if entry[1].acquire(blocking=False):
+            _engines.pop(name, None)
+            eng = entry[0]
+            entry[0] = None
+            entry[1].release()
+            if eng is not None:
+                eng.close()
+
+
 @router.post("/datasets/{name}/forget")
 def forget(name: str):
     counts = store.forget_dataset(_db(), name)
+    _evict_engine(name)
     if not any(counts.values()):
         raise HTTPException(404, f"Nothing saved for {name}.")
     return summary()
@@ -173,16 +191,24 @@ def _page_engine(db, name):
     paths = {n: p for n, p, _k in store.datasets(db)}
     if name not in paths:
         raise HTTPException(404, f"No file named {name}.")
+    evict = []
     with _engines_lock:
         entry = _engines.setdefault(name, [None, threading.Lock()])
         _engines.move_to_end(name)
         for old in list(_engines)[:-PAGE_ENGINES]:
             if _engines[old][1].acquire(blocking=False):  # never close an engine that is in use
-                _engines.pop(old)[1].release()
+                popped = _engines.pop(old)
+                if popped[0] is not None:
+                    evict.append(popped[0])
+                popped[1].release()
+    for old_eng in evict:
+        old_eng.close()
     with entry[1]:
         merges = store.merges(db, name)
         eng = entry[0]
         if eng is None or eng.datasets[name][0] != paths[name] or not eng.fresh(name) or eng.merges(name) != merges:
+            if eng is not None:
+                eng.close()
             eng = engine.Engine(memory_share=PAGE_ENGINES * 2)
             eng.load_scan(paths[name], store.get_json(db, f"scan:{name}"))  # the chat read the whole file already
             eng.attach(paths[name], name, merges=merges)  # refuses private folders, like the chat
