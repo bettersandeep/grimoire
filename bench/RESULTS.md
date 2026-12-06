@@ -1,5 +1,30 @@
 # Benchmark results
 
+## v0.30.0: Engine, profiling & verification speedups (2026-12-07)
+
+Head-to-head local benchmark of `v0.29.0` (`0a92db0`) vs `v0.30.0` across all supported file formats (same files, 100% parity on tables, issues and health scores):
+
+| Benchmark | `v0.29.0` | `v0.30.0` | Speedup |
+|---|---:|---:|---:|
+| Wide CSV `attach` (100k rows, 15 low-card text cols) | 1,418.5 ms | 619.4 ms | **2.3×** |
+| Wide CSV `issues()` (100k rows, 15 low-card text cols) | 543.8 ms | 74.6 ms | **7.3×** |
+| High-card CSV `attach` (100k rows, 10 high-card text cols) | 908.4 ms | 466.1 ms | **1.95×** |
+| High-card CSV `issues()` (100k rows, 10 high-card text cols) | 370.5 ms | 46.4 ms | **8.0×** |
+| CSV `attach` / `profile` (50k rows) | 499.7 ms / 160.7 ms | 228.9 ms / 63.6 ms | **2.2× / 2.5×** |
+| CSV.GZ `attach` / `profile` (50k rows) | 376.9 ms / 168.2 ms | 252.1 ms / 66.9 ms | **1.5× / 2.5×** |
+| Parquet `attach` / `profile` (50k rows) | 109.5 ms / 98.9 ms | 40.3 ms / 33.4 ms | **2.7× / 3.0×** |
+| JSONL `attach` / `profile` (50k rows) | 246.0 ms / 137.5 ms | 160.2 ms / 83.9 ms | **1.5× / 1.6×** |
+| SQLite `attach` / `profile` (50k rows, 2 tables) | 86.5 ms / 75.1 ms | 87.7 ms / 25.2 ms | **1.0× / 3.0×** |
+| Multi-file Glob CSV `attach` / `profile` (30k rows, 3 files) | 132.3 ms / 50.6 ms | 95.7 ms / 22.5 ms | **1.4× / 2.2×** |
+| Reply check (`verify.check_detail`, 250-value pool, traced) | 23.0 ms / reply | 0.03 ms / reply | **~780×** |
+
+What changed:
+- Low-cardinality `VARCHAR` columns (`approx_unique <= 1000`) check numeric/date parseability directly on the already-fetched `{value: count}` map instead of scanning the table with `try_cast`.
+- High-cardinality `VARCHAR` columns pre-filter on a 200-row sample (`USING SAMPLE 200 ROWS`) before running full-table `try_cast` only on likely numeric/date columns.
+- `_late_decimals()` short-circuits integer rows with `contains(col, '.') OR contains(col, 'e') OR contains(col, 'E')`.
+- Clean CSVs reuse the exact `count(*)` captured during `_scan_rejects()` instead of running a separate `SELECT count(*)` scan.
+- `verify.check_detail()` short-circuits when all claims trace directly, `check_reply()` extracts claims once, `walkthrough.steps()` runs once per learning card, and the Desktop API eliminates N+1/triple query reads and repeated DDL `init()` on 5-second polls.
+
 ## v0.25: Claude Haiku, Sonnet and Opus 5.5, up to 100 million rows (2026-11-10)
 
 Same questions, same model on both sides, one run each.
