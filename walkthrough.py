@@ -195,9 +195,9 @@ def _result(q, eng, parts):
     return line
 
 
-def card(q, eng, better=None):
+def card(q, eng, better=None, lines=None):
     """The plain-words learning card shown under an answer."""
-    lines = steps(q, eng)
+    lines = steps(q, eng) if lines is None else lines
     if not lines:
         return ""
     text = "\n\n---\nLearning mode: how this answer was made\n" + "\n".join(lines)

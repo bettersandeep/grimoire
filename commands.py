@@ -1,12 +1,11 @@
 """The /grimoire slash command. It runs plugin code only: no model call, no tokens."""
 
-import re
-from pathlib import Path
-
 import datetime
 import json
 import os
+import re
 import tempfile
+from pathlib import Path
 
 from . import audit, engine, learning, metrics, report, store, tools, walkthrough
 
@@ -202,10 +201,18 @@ def _report(db, dataset, eng=None):
     if not queries:
         return "No saved queries to report yet." if not dataset else f"No saved queries for {dataset}."
     title = f"Grimoire report: {dataset}" if dataset else "Grimoire report"
-    folder = os.path.join(store.data_dir(db) or tempfile.gettempdir(), "reports")
-    os.makedirs(folder, exist_ok=True)
+    base = store.data_dir(db)
+    if base:
+        folder = os.path.join(base, "reports")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    else:
+        folder = tempfile.mkdtemp(prefix="grimoire-reports-")
     path = os.path.join(folder, f"report-{datetime.datetime.now():%Y%m%d-%H%M%S}.html")
-    with open(path, "w", encoding="utf-8") as f:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(report.html_report(queries, title, _report_context(db, eng, queries)))
     return f"Saved a report of {_n(len(queries), 'query', 'queries')}: {path}\nOpen it in a browser: file://{path}"
 

@@ -7,6 +7,7 @@ Each check is best effort: if it cannot tell, it says nothing rather than guess.
 import calendar
 import datetime
 import re
+import threading
 
 from . import engine, learning, sqltree
 
@@ -21,22 +22,27 @@ def _clause(parts, name):
     return next((text for n, text in parts if n == name), None)
 
 
-_memo = {}  # (sql, files as opened) -> value; a changed file changes the key, so nothing goes stale
+_memo = {}  # (sql, engine version) -> value; a changed file or merge changes the key, so nothing goes stale
+_memo_lock = threading.Lock()
 
 
 def _rows(eng, sql):
-    """Rows of a small read-only query, remembered per file version; None when it fails or is slow."""
+    """Rows of a small read-only query, remembered per file version and merge rules; None when it fails or is slow."""
     if not sql:
         return None
-    key = (sql, tuple(sorted((eng._opened or {}).items())))
-    if key not in _memo:
-        try:
-            _memo[key] = eng.query(sql, AUDIT_TIMEOUT_S)[1]
-        except engine.EngineError:
-            _memo[key] = None  # also remembered: a count that is too slow is not tried again on every reply
+    key = (sql, eng.version_key())
+    with _memo_lock:
+        if key in _memo:
+            return _memo[key]
+    try:
+        result = eng.query(sql, AUDIT_TIMEOUT_S)[1]
+    except engine.EngineError:
+        result = None  # also remembered: a count that is too slow is not tried again on every reply
+    with _memo_lock:
+        _memo[key] = result
         if len(_memo) > 512:
             _memo.pop(next(iter(_memo)))
-    return _memo[key]
+    return result
 
 
 def _value(eng, sql):

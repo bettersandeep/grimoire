@@ -1,6 +1,7 @@
 """Durable state in the plugin's SQLite database: datasets, column profiles and notes, and queries."""
 
 import json
+import os
 import sqlite3
 import time
 
@@ -152,7 +153,8 @@ def clear_history(db):
 def reset(db):
     for table in ("datasets", "columns", "merges", "pending_merges", "queries", "settings", "metrics"):
         db.execute(f"DELETE FROM {table}")
-    db.execute("DELETE FROM sqlite_sequence WHERE name = 'queries'")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").fetchone():
+        db.execute("DELETE FROM sqlite_sequence WHERE name = 'queries'")
     db.commit()
 
 
@@ -302,19 +304,21 @@ def save_query(db, session_id, sql, purpose, columns, rows, truncated, datasets=
     return f"q{cur.lastrowid}"
 
 
+def _row_to_query(row):
+    return {
+        "id": f"q{row[0]}", "session_id": row[1], "sql": row[2], "purpose": row[3],
+        "columns": json.loads(row[4]), "rows": json.loads(row[5]), "truncated": bool(row[6]), "created_at": row[7],
+        "datasets": [d for d in (row[8] or "").split(",") if d], "question": row[9],
+    }
+
+
 def get_query(db, query_id):
     row = db.execute(
         "SELECT id, session_id, sql, purpose, columns, rows, truncated, created_at, datasets, question "
         "FROM queries WHERE id = ?",
         (_number(query_id),),
     ).fetchone()
-    if row is None:
-        return None
-    return {
-        "id": f"q{row[0]}", "session_id": row[1], "sql": row[2], "purpose": row[3],
-        "columns": json.loads(row[4]), "rows": json.loads(row[5]), "truncated": bool(row[6]), "created_at": row[7],
-        "datasets": [d for d in (row[8] or "").split(",") if d], "question": row[9],
-    }
+    return None if row is None else _row_to_query(row)
 
 
 def queries_for(db, dataset=None, limit=30):
@@ -329,14 +333,21 @@ def queries_for(db, dataset=None, limit=30):
             return []
         rows = db.execute(f"SELECT {cols} FROM queries WHERE session_id IS ? ORDER BY id DESC LIMIT ?",
                           (last[0], limit)).fetchall()
-    return [get_query(db, r[0]) for r in reversed(rows)]
+    return [_row_to_query(r) for r in reversed(rows)]
+
+
+def recent_query_records(db, limit=30):
+    """Most recent saved queries, newest first, as full query dicts in one SQLite read."""
+    cols = "id, session_id, sql, purpose, columns, rows, truncated, created_at, datasets, question"
+    rows = db.execute(f"SELECT {cols} FROM queries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [_row_to_query(r) for r in rows]
 
 
 def data_dir(db):
     """The folder that holds the plugin database, or None for an in-memory database."""
     for _seq, name, path in db.execute("PRAGMA database_list").fetchall():
         if name == "main" and path:
-            return path.rsplit("/", 1)[0]
+            return os.path.dirname(path) or None
     return None
 
 

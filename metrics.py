@@ -23,7 +23,7 @@ def validate(eng, name, expression):
     works = []
     for dataset in eng.datasets:
         for ref in eng.tables(dataset):
-            sql_ref = ".".join(engine.ident(p) for p in ref.split(".", 1))
+            sql_ref = engine.sql_ref(ref)
             try:
                 eng.query(f"SELECT {expression} FROM {sql_ref} LIMIT 0")
                 works.append(ref)

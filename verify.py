@@ -113,7 +113,7 @@ def numeric_values(obj):
     return [abs(v) for v in signed_values(obj)]
 
 
-def wrong_rows(text, rows):
+def wrong_rows(text, rows, claims=None):
     """[(raw, label, owner)]: numbers the reply puts next to one label (North) that the results hold only in
     another label's row (South). rows: the result rows the answer rests on; a label is a text cell.
     Precise on purpose: a stretch of text that names two labels, or none, is not read, and a number that is in
@@ -134,7 +134,7 @@ def wrong_rows(text, rows):
     label_at = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, longest_first)) + r")(?!\w)", re.I)
     text = text or ""
     found, start = [], 0
-    for claim in extract(text):
+    for claim in (extract(text) if claims is None else claims):
         line_start = text.rfind("\n", 0, claim["at"]) + 1
         named = {m.lower() for m in label_at.findall(text, max(start, line_start), claim["at"])}
         start = claim["end"]
@@ -160,7 +160,7 @@ _NOT = re.compile(r"\b(?:not|no|never|without)\b|n't\b", re.I)
 _UP_LEAD = re.compile(r"(?:\b(?:is|are|was|were|went|goes?|going|gone|moved|ticked|edged|shot)\s+|[,:;(]\s*|^\s*)$", re.I)
 
 
-def rises_on_negatives(text, signed):
+def rises_on_negatives(text, signed, claims=None):
     """Raw claims that the text calls a rise, where the results hold that number only as a negative.
     signed: result numbers with their sign. Only this direction is checked: a fall word next to a positive
     number is often right ("fell to 1,200", or a column of drops), so it says nothing."""
@@ -170,7 +170,7 @@ def rises_on_negatives(text, signed):
         return []
     text = text or ""
     found = []
-    for claim in extract(text):
+    for claim in (extract(text) if claims is None else claims):
         if claim["skip"]:
             continue  # a year or a round factor is not a size that can rise
         before = text[max(0, claim["at"] - 60):claim["at"]]
@@ -248,7 +248,7 @@ class Checked(NamedTuple):
     unchecked: list  # a year or a round factor that no result holds, with the reason: "2024 (looks like a year)"
 
 
-def check_detail(text, values, ignore=(), totals=()):
+def check_detail(text, values, ignore=(), totals=(), claims=None):
     """Sort the claims in text into a Checked. loose: with a few hundred result values there are about
     270k pairs, so an invented number can match by chance; the verdict then asks the reader to check them.
     A year or a round factor counts only when a result holds it: "÷ 100" or "in 2024" may not be a claim,
@@ -261,12 +261,15 @@ def check_detail(text, values, ignore=(), totals=()):
     """
     pool = sorted(set(values))
     ignored = {s.replace(",", "") for s in ignore}
-    claims = [c for c in extract(text) if c["raw"].split()[0].rstrip("%").replace(",", "") not in ignored]
+    raw_claims = extract(text) if claims is None else claims
+    claims = [c for c in raw_claims if c["raw"].split()[0].rstrip("%").replace(",", "") not in ignored]
     sourced, rest = [], []
     for claim in claims:
         ok = _matches(pool, claim["value"], claim["tol"], claim["percent"]) or (
             claim["written"] is not None and _near(pool, claim["written"], claim["written_tol"]))
         (sourced if ok else rest).append(claim)
+    if not rest:
+        return Checked([c["raw"] for c in sourced], [], [], [], [])
     # "29.05M" traces as 29.05 when the result is in millions: arithmetic with it must use 29.05, not 29,050,000
     shown = sorted({c["value"] if _matches(pool, c["value"], c["tol"], c["percent"]) else c["written"]
                     for c in sourced})

@@ -86,9 +86,9 @@ def hermes_verdict(real_path):
         return None
     read_error, homes, documents = api
     try:
-        if read_error(str(real_path)):
-            return True
         real = os.path.realpath(real_path)
+        if read_error(real):
+            return True
         if not any(_inside(real, home()) for home in homes):
             return None
         cache = documents()

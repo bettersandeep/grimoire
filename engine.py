@@ -185,10 +185,29 @@ class Engine:
         self._sqlite = {}   # (path, mtime, size) -> (temp folder, exported tables) for SQLite files
         self._unfinished = set()  # file versions whose type read timed out
         self._left_out = {}       # dataset -> why the last rebuild could not open it
-        self._allow_private = False  # the last attach's setting; every rebuild checks each file again with it
+        self._allow_private = {}  # dataset -> bool; every rebuild checks each file again with its own setting
         self._con = None
         # ponytail: one lock for all sessions; per-connection cursors if gateway concurrency hurts.
         self._lock = threading.RLock()
+
+    def close(self):
+        """Close the DuckDB connection and delete any exported SQLite temp files."""
+        with self._lock:
+            old, self._con = self._con, None
+            if old is not None:
+                old.close()
+            for key in list(self._sqlite):
+                _drop_export(self._sqlite.pop(key)[0])
+
+    def version_key(self):
+        """Changes whenever any attached file or merge rule changes (used to key read-only audit caches)."""
+        with self._lock:
+            opened = tuple(sorted(self._opened.items()))
+            merges = tuple(sorted(
+                (d, tuple(sorted((k, tuple(sorted(m.items()))) for k, m in (ms or {}).items())))
+                for d, ms in self._merges.items()
+            ))
+            return opened, merges
 
     @property
     def datasets(self):
@@ -204,14 +223,12 @@ class Engine:
         Files in private folders (credentials, app data) are refused unless allow_private; every file a
         folder or pattern expands to is checked, after links are resolved."""
         real, kind, dataset = self._check(path, name, allow_private)
-        self._allow_private = allow_private
-        return self._add(real, kind, dataset, merges, path)
+        return self._add(real, kind, dataset, merges, path, allow_private)
 
     def attach_all(self, items, allow_private=False):
         """Open many saved files with one rebuild, after a restart. items: [(path, name, merges)].
         A file that is gone or broken is left out, and every other file still opens."""
         with self._lock:
-            self._allow_private = allow_private
             for path, name, merges in items:
                 try:
                     real, kind, dataset = self._check(path, name, allow_private)
@@ -219,6 +236,7 @@ class Engine:
                     continue
                 self._sources[dataset] = (real, kind)
                 self._merges[dataset] = merges or {}
+                self._allow_private[dataset] = bool(allow_private)
             if self._sources:
                 self._rebuild()
 
@@ -262,11 +280,12 @@ class Engine:
             )
         return real, kind, dataset_name(real, name)
 
-    def _add(self, real, kind, dataset, merges, shown):
+    def _add(self, real, kind, dataset, merges, shown, allow_private=False):
         with self._lock:
-            previous = self._sources.get(dataset), self._merges.get(dataset)
+            previous = self._sources.get(dataset), self._merges.get(dataset), self._allow_private.get(dataset)
             self._sources[dataset] = (real, kind)
             self._merges[dataset] = merges or {}
+            self._allow_private[dataset] = bool(allow_private)
             try:
                 self._rebuild()
                 problem = self._left_out.get(dataset)
@@ -275,8 +294,11 @@ class Engine:
             if problem is not None:  # put the old state back, then say why
                 self._sources.pop(dataset, None)
                 self._merges.pop(dataset, None)
+                self._allow_private.pop(dataset, None)
                 if previous[0] is not None:
-                    self._sources[dataset], self._merges[dataset] = previous
+                    self._sources[dataset], self._merges[dataset] = previous[0], previous[1]
+                    if previous[2] is not None:
+                        self._allow_private[dataset] = previous[2]
                 self._rebuild()
                 raise EngineError(f"Cannot read {shown}: {problem}")
         return dataset, kind
@@ -298,7 +320,24 @@ class Engine:
             if self._sources.pop(dataset, None) is None:
                 raise EngineError(f"Unknown dataset '{dataset}'.")
             self._merges.pop(dataset, None)
+            self._allow_private.pop(dataset, None)
             self._rebuild()
+
+    def sync(self, keep_names, new_merges):
+        """Drop datasets not in keep_names and update changed merge rules in a single rebuild."""
+        with self._lock:
+            changed = False
+            for name in list(self._sources):
+                if name not in keep_names:
+                    self._sources.pop(name, None)
+                    self._merges.pop(name, None)
+                    self._allow_private.pop(name, None)
+                    changed = True
+                elif name in new_merges and new_merges[name] != (self._merges.get(name) or {}):
+                    self._merges[name] = new_merges[name]
+                    changed = True
+            if changed:
+                self._rebuild()
 
     def set_merges(self, dataset, merges):
         """Replace the merge rules of an attached dataset and rebuild, so the next query follows them."""
@@ -357,6 +396,7 @@ class Engine:
         for dataset in left_out:
             self._sources.pop(dataset)
             self._merges.pop(dataset, None)
+            self._allow_private.pop(dataset, None)
         self._left_out = left_out
         con.execute("SET allowed_paths = ?", [readable])
         con.execute("SET enable_external_access = false")
@@ -372,8 +412,10 @@ class Engine:
     def _open(self, con, dataset, path, kind, merges):
         """Create one dataset's tables or view in con. Returns (table references, files a query may read)."""
         # A folder or pattern can match new files since attach, and a link can point somewhere else now.
-        for f in files_of(path):
-            _refuse_private(f, self._allow_private)
+        files = files_of(path)
+        allow_private = self._allow_private.get(dataset, False)
+        for f in files:
+            _refuse_private(f, allow_private)
         if kind == "sqlite":
             key = _file_key(path)
             if key not in self._sqlite:  # export once per file version; every rebuild only reloads the CSVs
@@ -390,7 +432,6 @@ class Engine:
             for ref in refs:
                 _merge_in_place(con, ref, merges)
             return refs, []
-        files = files_of(path)
         target = _list_literal(files) if is_many(path) else literal(path)
         source = f"{READERS[kind]}({target}"
         if is_many(path):
@@ -489,12 +530,12 @@ class Engine:
         _, rows, _ = self.query(f"DESCRIBE {table}")
         return [(r[0], r[1]) for r in rows]
 
-    def profile(self, table):
+    def profile(self, table, total_rows=None):
         """(SUMMARIZE rows as dicts, the table the checks must read, sampled).
         The checks read the table once or more per column, and every read of a view parses the file again
         (800,000 rows, 27 columns: 16 s). So the rows are copied into memory once: all of them up to
         SAMPLE_ROWS, a repeatable random sample above that (sampled is then True)."""
-        sampled = self.row_count(table) > SAMPLE_ROWS
+        sampled = (self.row_count(table) if total_rows is None else total_rows) > SAMPLE_ROWS
         copy = (f"CREATE OR REPLACE TEMP TABLE grimoire_sample AS SELECT * FROM {table}"
                 + (f" USING SAMPLE {SAMPLE_ROWS} ROWS (reservoir, 7)" if sampled else ""))
         try:
@@ -531,16 +572,19 @@ class Engine:
         out = {"column": column, "type": typ, "filled": filled, "empty": empty}
         numeric = is_number_type(typ)
         if numeric and filled:
-            row = q(f"SELECT min({c}), quantile_cont({c}, [0.05, 0.25, 0.5, 0.75, 0.95]), max({c}), avg({c}), "
-                    f"stddev_samp({c}), count(*) FILTER ({c} < 0), count(*) FILTER ({c} = 0) FROM {table}")[0]
-            p05, q1, med, q3, p95 = row[1]
-            low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
-            outliers = q(f"SELECT count(*) FILTER ({c} < {low} OR {c} > {high}) FROM {table}")[0][0]
-            extremes = [r[0] for r in q(f"SELECT {c} FROM {table} WHERE {c} < {low} OR {c} > {high} "
-                                        f"ORDER BY abs({c} - {med}) DESC LIMIT 3")]
+            fin = f"FILTER (WHERE isfinite({c}::DOUBLE))"
+            row = q(f"SELECT min({c}) {fin}, quantile_cont({c}, [0.05, 0.25, 0.5, 0.75, 0.95]) {fin}, "
+                    f"max({c}) {fin}, avg({c}) {fin}, stddev_samp({c}) {fin}, "
+                    f"count(*) FILTER ({c} < 0), count(*) FILTER ({c} = 0) FROM {table}")[0]
+            p05, q1, med, q3, p95 = row[1] if row[1] else (None, None, None, None, None)
             out.update(min=row[0], p05=p05, p25=q1, median=med, p75=q3, p95=p95, max=row[2],
-                       mean=row[3], stddev=row[4], negative=row[5], zero=row[6],
-                       outliers={"rule": "outside 1.5 x IQR", "rows": outliers, "most_extreme": extremes})
+                       mean=row[3], stddev=row[4], negative=row[5], zero=row[6])
+            if q1 is not None and q3 is not None and med is not None:
+                low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+                outliers = q(f"SELECT count(*) FILTER (isfinite({c}::DOUBLE) AND ({c} < {low} OR {c} > {high})) FROM {table}")[0][0]
+                extremes = [r[0] for r in q(f"SELECT {c} FROM {table} WHERE isfinite({c}::DOUBLE) AND ({c} < {low} OR {c} > {high}) "
+                                            f"ORDER BY abs({c} - {med}) DESC LIMIT 3")]
+                out["outliers"] = {"rule": "outside 1.5 x IQR", "rows": outliers, "most_extreme": extremes}
         elif ("DATE" in typ or "TIMESTAMP" in typ) and filled:
             lo, hi = q(f"SELECT min({c}), max({c}) FROM {table}")[0]
             months = q(f"SELECT strftime(date_trunc('month', {c}), '%Y-%m') m, count(*) FROM {table} "
@@ -563,6 +607,16 @@ class Engine:
     def issues(self, table, profile_rows):
         """Data problems worth asking the user about, as short dicts. Reads only aggregates."""
         found = []
+        varchars = [r["column_name"] for r in profile_rows if str(r["column_type"]).upper() == "VARCHAR"]
+        cast_counts = {}
+        if varchars:
+            exprs = []
+            for col in varchars:
+                c = ident(col)
+                exprs.extend((f"count({c})", f"count(try_cast({c} AS DOUBLE))", f"count(try_cast({c} AS DATE))"))
+            vals = self.query("SELECT " + ", ".join(exprs) + f" FROM {table}", SETUP_TIMEOUT_S)[1][0]
+            for i, col in enumerate(varchars):
+                cast_counts[col] = vals[3 * i:3 * i + 3]
         for r in profile_rows:
             col, typ = r["column_name"], str(r["column_type"]).upper()
             empty = float(r.get("null_percentage") or 0)
@@ -571,9 +625,8 @@ class Engine:
             if typ != "VARCHAR":
                 continue
             c = ident(col)
-            for target, label in (("DOUBLE", "number"), ("DATE", "date")):
-                filled, ok = self.query(
-                    f"SELECT count({c}), count(try_cast({c} AS {target})) FROM {table}")[1][0]
+            filled, ok_num, ok_date = cast_counts[col]
+            for ok, target, label in ((ok_num, "DOUBLE", "number"), (ok_date, "DATE", "date")):
                 if filled and ok < filled and ok >= 0.9 * filled:
                     bad = [row[0] for row in self.query(
                         f"SELECT DISTINCT {c} FROM {table} WHERE {c} IS NOT NULL "

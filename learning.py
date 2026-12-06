@@ -75,9 +75,16 @@ def clauses(sql):
     i = 0
     while i < len(text):
         ch = text[i]
-        if ch == "'":
-            end = text.find("'", i + 1)
-            i = len(text) if end < 0 else end + 1
+        if ch in ("'", '"'):
+            i += 1
+            while i < len(text):
+                if text[i] == ch:
+                    i += 1
+                    if i < len(text) and text[i] == ch:  # escaped quote '' or ""
+                        i += 1
+                        continue
+                    break
+                i += 1
             continue
         if ch == "(":
             depth += 1
