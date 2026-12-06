@@ -1324,6 +1324,11 @@ def test_review_hardening(tmp, db):
     if os.name == "posix":
         assert (os.stat(rep_path).st_mode & 0o777) == 0o600, oct(os.stat(rep_path).st_mode)
 
+    # 9. Wildcard globs matching private dirs refuse before globbing (no existence leak)
+    for pat in ("~/.herme?/definitely_no_such_file_xyz.json", "~/*/*.csv"):
+        res = call(tools.attach, path=pat)
+        assert "does not open files in ~/.hermes" in res.get("error", ""), (pat, res)
+
 
 def call(handler, **args):
     return json.loads(handler(args, session_id="test"))
