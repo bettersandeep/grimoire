@@ -1,5 +1,6 @@
 """Point the model to Grimoire for data files: a hint when one is mentioned, a block on raw reads."""
 
+import fnmatch
 import os
 import re
 from pathlib import Path
@@ -111,6 +112,8 @@ def private_folder(real_path, home=None):
     if any(text == ok.casefold() or text.startswith(ok.casefold() + "/") for ok in _PRIVATE_OK):
         return None
     top = rel.parts[0].casefold() if rel.parts else ""
+    if any(ch in top for ch in "*?["):
+        return next((p for p in _PRIVATE if fnmatch.fnmatchcase(p.casefold(), top)), None)
     return next((p for p in _PRIVATE if p.casefold() == top), None)
 
 
