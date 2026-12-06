@@ -1,0 +1,59 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="fonts.css"><style>
+*{box-sizing:border-box;margin:0}
+body{width:1200px;height:600px;overflow:hidden;position:relative;background:radial-gradient(900px 600px at 72% 30%,#22164a,#120c26 50%,#0c0816 85%);color:#f4ead2;font-family:"Geist",sans-serif;padding:48px 68px}
+.tex{position:absolute;inset:0;opacity:.24;mix-blend-mode:overlay}
+.k{position:relative;font:600 13px "Geist Mono",monospace;letter-spacing:3.5px;text-transform:uppercase;color:#43e0c0}
+h2{position:relative;font:600 54px/1.05 "Geist Serif",serif;letter-spacing:-1.5px;margin:10px 0 8px}
+.sub{position:relative;font:400 14.5px "Geist Mono",monospace;color:#a99fcc;margin-bottom:28px}
+.legend{position:relative;display:flex;gap:24px;margin-bottom:18px;font:500 13px "Geist Mono",monospace;color:#cfc6e6}
+.dot{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:7px;vertical-align:-1px}
+.d-old{background:#7c5cff88}.d-new{background:#43e0c0}
+.row{position:relative;display:grid;grid-template-columns:255px 1fr 220px;align-items:center;gap:20px;margin:14px 0}
+.lab{font:600 17px "Geist",sans-serif}.lab span{display:block;font:400 12px "Geist Mono",monospace;color:#a99fcc;margin-top:2px}
+.bars{display:flex;flex-direction:column;gap:5px}
+.track{height:16px;background:#ffffff10;border-radius:3px;position:relative;overflow:hidden}
+.track i{position:absolute;inset:0 auto 0 0;border-radius:3px}
+.old{background:#7c5cff99}.new{background:#43e0c0}
+.val{font:600 22px "Geist Serif",serif;color:#43e0c0}.val span{display:block;font:400 12px "Geist Mono",monospace;color:#b9b0d6;margin-top:2px}
+.note{position:absolute;left:68px;bottom:28px;font:400 12.5px "Geist Mono",monospace;color:#a99fcc}
+.credit{position:absolute;right:68px;bottom:28px;font:400 12.5px "Geist Mono",monospace;color:#a99fcc}
+</style></head><body>
+<svg class="tex" width="1200" height="600"><filter id="p"><feTurbulence type="fractalNoise" baseFrequency=".85" numOctaves="3" seed="11"/><feColorMatrix type="saturate" values="0"/></filter><rect width="100%" height="100%" filter="url(#p)"/></svg>
+<div class="k">Grimoire v0.30.0 · Engine &amp; Verification Speedups</div>
+<h2>2×–3× faster attach &amp; profile</h2>
+<div class="sub">Same files, same DuckDB queries, 100% output parity · measured locally against v0.29.0</div>
+<div class="legend"><span><i class="dot d-old"></i>v0.29.0</span><span><i class="dot d-new"></i>v0.30.0</span></div>
+
+<div class="row">
+  <div class="lab">Wide CSV attach<span>100k rows · 15 text cols</span></div>
+  <div class="bars"><div class="track"><i class="old" style="width:100%"></i></div><div class="track"><i class="new" style="width:43.7%"></i></div></div>
+  <div class="val">2.3× faster<span>1,419 ms → 619 ms</span></div>
+</div>
+
+<div class="row">
+  <div class="lab">Parquet attach &amp; profile<span>50k rows · mixed types</span></div>
+  <div class="bars"><div class="track"><i class="old" style="width:100%"></i></div><div class="track"><i class="new" style="width:35.4%"></i></div></div>
+  <div class="val">2.8× faster<span>208 ms → 74 ms</span></div>
+</div>
+
+<div class="row">
+  <div class="lab">SQLite profile<span>50k rows · 2 tables</span></div>
+  <div class="bars"><div class="track"><i class="old" style="width:100%"></i></div><div class="track"><i class="new" style="width:33.6%"></i></div></div>
+  <div class="val">3.0× faster<span>75 ms → 25 ms</span></div>
+</div>
+
+<div class="row">
+  <div class="lab">Data-quality issues()<span>100k rows · 15 text cols</span></div>
+  <div class="bars"><div class="track"><i class="old" style="width:100%"></i></div><div class="track"><i class="new" style="width:13.7%"></i></div></div>
+  <div class="val">7.3× faster<span>544 ms → 75 ms</span></div>
+</div>
+
+<div class="row">
+  <div class="lab">Reply number check<span>250-value pool · traced</span></div>
+  <div class="bars"><div class="track"><i class="old" style="width:100%"></i></div><div class="track"><i class="new" style="width:1.2%"></i></div></div>
+  <div class="val">780× faster<span>23.0 ms → 0.03 ms</span></div>
+</div>
+
+<div class="note">Full multi-format benchmark (CSV, CSV.GZ, Parquet, JSONL, SQLite, Glob): bench/RESULTS.md</div>
+<div class="credit">github.com/bettersandeep/grimoire</div>
+</body></html>

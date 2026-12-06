@@ -1329,6 +1329,16 @@ def test_review_hardening(tmp, db):
         res = call(tools.attach, path=pat)
         assert "does not open files in ~/.hermes" in res.get("error", ""), (pat, res)
 
+    # 10. High-cardinality VARCHAR that is almost all numbers is still detected by sampled pre-filter
+    hc = tmp / "highcard.csv"
+    hc.write_text("code,label\n" + "".join(f"{10000 + i},item_{i}\n" for i in range(1500)) + "bad1,x\nbad2,y\n")
+    hc_eng = engine.Engine()
+    hc_eng.attach(str(hc))
+    hc_rows, hc_src, _ = hc_eng.profile("highcard")
+    hc_issues = hc_eng.issues(hc_src, hc_rows)
+    assert any(i.get("column") == "code" and "almost all numbers" in i.get("issue", "") and i.get("bad_rows") == 2 for i in hc_issues), hc_issues
+    hc_eng.close()
+
 
 def call(handler, **args):
     return json.loads(handler(args, session_id="test"))

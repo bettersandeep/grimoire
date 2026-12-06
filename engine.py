@@ -180,6 +180,7 @@ class Engine:
         self._tables = {}   # dataset name -> list of table references
         self._merges = {}   # dataset name -> {(table, column): {from_value: to_value}}
         self._rejects = {}  # (path, mtime, size) -> (count, first rejected lines)
+        self._csv_rows = {}  # (path, mtime, size) -> exact row count from reject scan when skipped == 0
         self._opened = {}   # dataset name -> (path, mtime, size) when its view or copy was built
         self._widen = {}    # (path, mtime, size) -> {column: type} for whole-number columns with later decimals
         self._sqlite = {}   # (path, mtime, size) -> (temp folder, exported tables) for SQLite files
@@ -441,7 +442,10 @@ class Engine:
             # Skip malformed lines instead of guessing one text column; the skipped lines are reported.
             source += ", ignore_errors = true"
             if key not in self._rejects:
-                self._rejects[key] = _with_timeout(con, SETUP_TIMEOUT_S, _scan_files, con, files, is_many(path))
+                skipped, first, n_rows = _with_timeout(con, SETUP_TIMEOUT_S, _scan_files, con, files, is_many(path))
+                self._rejects[key] = (skipped, first)
+                if skipped == 0:
+                    self._csv_rows[key] = n_rows
         if key not in self._widen:
             try:
                 self._widen[key] = _with_timeout(con, SETUP_TIMEOUT_S, _late_decimals, con, kind, source + ")")
@@ -524,6 +528,11 @@ class Engine:
                 "SELECT count(*) FROM duckdb_functions() WHERE function_name = ?", [name]).fetchone()[0])
 
     def row_count(self, table):
+        plain = table[1:-1].replace('""', '"') if len(table) >= 2 and table[0] == '"' and table[-1] == '"' else table
+        with self._lock:
+            key = self._opened.get(plain)
+            if key is not None and key in self._csv_rows:
+                return self._csv_rows[key]
         return self.query(f"SELECT count(*) FROM {table}", SETUP_TIMEOUT_S)[1][0][0]
 
     def schema(self, table):
@@ -607,16 +616,38 @@ class Engine:
     def issues(self, table, profile_rows):
         """Data problems worth asking the user about, as short dicts. Reads only aggregates."""
         found = []
-        varchars = [r["column_name"] for r in profile_rows if str(r["column_type"]).upper() == "VARCHAR"]
+        high_varchars = [r["column_name"] for r in profile_rows
+                         if str(r["column_type"]).upper() == "VARCHAR" and (r.get("approx_unique") or 0) > 1000]
         cast_counts = {}
-        if varchars:
-            exprs = []
-            for col in varchars:
-                c = ident(col)
-                exprs.extend((f"count({c})", f"count(try_cast({c} AS DOUBLE))", f"count(try_cast({c} AS DATE))"))
-            vals = self.query("SELECT " + ", ".join(exprs) + f" FROM {table}", SETUP_TIMEOUT_S)[1][0]
-            for i, col in enumerate(varchars):
-                cast_counts[col] = vals[3 * i:3 * i + 3]
+        if high_varchars:
+            # Pre-filter high-cardinality text columns on a 200-row random sample: a >=90% numeric/date column
+            # passes >=60% on a 200-row sample with >99.9999% probability, skipping plain text columns in <1 ms.
+            s_exprs = [e for col in high_varchars for e in (
+                f"count({ident(col)})", f"count(try_cast({ident(col)} AS DOUBLE))", f"count(try_cast({ident(col)} AS DATE))")]
+            s_vals = self.query(
+                "SELECT " + ", ".join(s_exprs) + f" FROM (SELECT * FROM {table} USING SAMPLE 200 ROWS (reservoir, 7))",
+                SETUP_TIMEOUT_S)[1][0]
+            candidates = []
+            for i, col in enumerate(high_varchars):
+                sf, sn, sd = s_vals[3 * i:3 * i + 3]
+                if sf and (sn >= 0.6 * sf or sd >= 0.6 * sf):
+                    candidates.append((col, sn >= 0.6 * sf, sd >= 0.6 * sf))
+            if candidates:
+                exprs = []
+                for col, chk_num, chk_date in candidates:
+                    c = ident(col)
+                    exprs.append(f"count({c})")
+                    if chk_num:
+                        exprs.append(f"count(try_cast({c} AS DOUBLE))")
+                    if chk_date:
+                        exprs.append(f"count(try_cast({c} AS DATE))")
+                vals = self.query("SELECT " + ", ".join(exprs) + f" FROM {table}", SETUP_TIMEOUT_S)[1][0]
+                pos = 0
+                for col, chk_num, chk_date in candidates:
+                    filled = vals[pos]; pos += 1
+                    ok_num = vals[pos] if chk_num else 0; pos += int(chk_num)
+                    ok_date = vals[pos] if chk_date else 0; pos += int(chk_date)
+                    cast_counts[col] = (filled, ok_num, ok_date)
         for r in profile_rows:
             col, typ = r["column_name"], str(r["column_type"]).upper()
             empty = float(r.get("null_percentage") or 0)
@@ -625,19 +656,27 @@ class Engine:
             if typ != "VARCHAR":
                 continue
             c = ident(col)
-            filled, ok_num, ok_date = cast_counts[col]
-            for ok, target, label in ((ok_num, "DOUBLE", "number"), (ok_date, "DATE", "date")):
-                if filled and ok < filled and ok >= 0.9 * filled:
-                    bad = [row[0] for row in self.query(
-                        f"SELECT DISTINCT {c} FROM {table} WHERE {c} IS NOT NULL "
-                        f"AND try_cast({c} AS {target}) IS NULL LIMIT 3")[1]]
-                    found.append({"column": col, "issue": f"text column that is almost all {label}s",
-                                  "bad_rows": filled - ok, "examples": [cut(b) for b in bad]})
             if (r.get("approx_unique") or 0) <= 1000:
                 counts = dict(self.query(f"SELECT {c}, count(*) FROM {table} WHERE {c} IS NOT NULL GROUP BY 1")[1])
+                filled = sum(counts.values())
+                for check_fn, label in ((_is_number_str, "number"), (_is_date_str, "date")):
+                    ok = sum(n for v, n in counts.items() if isinstance(v, str) and check_fn(v))
+                    if filled and ok < filled and ok >= 0.9 * filled:
+                        bad = [v for v in counts if isinstance(v, str) and not check_fn(v)][:3]
+                        found.append({"column": col, "issue": f"text column that is almost all {label}s",
+                                      "bad_rows": filled - ok, "examples": [cut(b) for b in bad]})
                 for group in variant_groups(counts)[:5]:
                     found.append({"column": col, "issue": "spelling variants of one value",
                                   "variants": [{"value": cut(v), "rows": counts[v]} for v in group]})
+            elif col in cast_counts:
+                filled, ok_num, ok_date = cast_counts[col]
+                for ok, target, label in ((ok_num, "DOUBLE", "number"), (ok_date, "DATE", "date")):
+                    if filled and ok < filled and ok >= 0.9 * filled:
+                        bad = [row[0] for row in self.query(
+                            f"SELECT DISTINCT {c} FROM {table} WHERE {c} IS NOT NULL "
+                            f"AND try_cast({c} AS {target}) IS NULL LIMIT 3")[1]]
+                        found.append({"column": col, "issue": f"text column that is almost all {label}s",
+                                      "bad_rows": filled - ok, "examples": [cut(b) for b in bad]})
         return found + self.suspicious(table, profile_rows)
 
     def suspicious(self, table, profile_rows, today=None):
@@ -790,6 +829,29 @@ def is_number_type(typ):
     return t in _WHOLE or t in _FRACTION or bool(re.fullmatch(r"(DECIMAL|NUMERIC)(\(\d+,\s*\d+\))?", t))
 
 
+_ISO_DATE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
+
+
+def _is_number_str(s):
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_date_str(s):
+    m = _ISO_DATE.match(s.strip())
+    if not m:
+        return False
+    y, mo, d = (int(p) for p in m.group(0).split("-"))
+    try:
+        datetime.date(y, mo, d)
+        return True
+    except ValueError:
+        return False
+
+
 def _late_decimals(con, kind, source):
     """{column: 'DOUBLE'} for columns DuckDB typed as whole numbers from its sample of the first rows, but that
     hold decimals further down (30,000 rows of 100, then 0.4: the 0.4 would be read as 0). One full read."""
@@ -798,7 +860,8 @@ def _late_decimals(con, kind, source):
         return {}
     if kind == "csv":  # every value as text, so "N/A" or "0.4" cannot hide behind the sampled type
         text = source[:-1] + ", all_varchar = true)"
-        frac = lambda c: f"bool_or(try_cast({ident(c)} AS DOUBLE) <> floor(try_cast({ident(c)} AS DOUBLE)))"
+        frac = lambda c: (f"bool_or((contains({ident(c)}, '.') OR contains({ident(c)}, 'e') OR contains({ident(c)}, 'E')) "
+                          f"AND try_cast({ident(c)} AS DOUBLE) <> floor(try_cast({ident(c)} AS DOUBLE)))")
         found = con.execute(f"SELECT {', '.join(frac(c) for c in whole)} FROM {text}").fetchone()
         return {c: "DOUBLE" for c, yes in zip(whole, found) if yes}
     full = dict((c, t) for c, t, *_ in con.execute(f"DESCRIBE SELECT * FROM {source[:-1]}, sample_size = -1)").fetchall())
@@ -816,23 +879,24 @@ def _pin_types(con, kind, source, widen):
 
 
 def _scan_files(con, files, label):
-    """Skipped lines over one or more files (DuckDB cannot collect rejects across a merged read)."""
-    total, first = 0, []
+    """Skipped lines and total row count over one or more files (DuckDB cannot collect rejects across a merged read)."""
+    total, first, total_rows = 0, [], 0
     for f in files:
-        count, lines = _scan_rejects(con, literal(f))
+        count, lines, n_rows = _scan_rejects(con, literal(f))
         total += count
+        total_rows += n_rows
         prefix = f"{Path(f).name} " if label else ""
         first += [(f"{prefix}line {line}", err, text) for line, err, text in lines]
-    return total, first[:MAX_REJECTS]
+    return total, first[:MAX_REJECTS], total_rows
 
 
 def _scan_rejects(con, target):
     """Read the whole CSV once and keep the lines the reader could not parse. target: the reader's
     arguments before the reject options (a path literal or list, plus options)."""
-    con.execute(
-        f"SELECT count(COLUMNS(*)) FROM read_csv({target}, store_rejects = true, "
+    n_rows = con.execute(
+        f"SELECT count(*), count(COLUMNS(*)) FROM read_csv({target}, store_rejects = true, "
         "rejects_table = 'grimoire_rejects', rejects_scan = 'grimoire_scans')"
-    ).fetchall()
+    ).fetchall()[0][0]
     # one bad line can be reported more than once (several errors, or by the sniffer and the scan)
     count = con.execute("SELECT count(DISTINCT line) FROM grimoire_rejects").fetchone()[0]
     first = con.execute(
@@ -840,7 +904,7 @@ def _scan_rejects(con, target):
         "FROM grimoire_rejects GROUP BY line ORDER BY line LIMIT ?", [MAX_REJECTS]).fetchall()
     con.execute("DROP TABLE grimoire_rejects")
     con.execute("DROP TABLE grimoire_scans")
-    return count, [(int(line), str(err), text) for line, err, text in first]
+    return count, [(int(line), str(err), text) for line, err, text in first], int(n_rows)
 
 
 def merges_for(merges, table):

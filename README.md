@@ -220,6 +220,10 @@ The optional Data bot, with only Grimoire's tools, used 4,400 to 5,000 input tok
 Run the benchmark yourself with `bench/make_data.py` and `bench/run.py run`; it uses a free model by default (`meituan/longcat-2.5:free`), so it needs no paid model.
 `bench/run.py report --out bench/results-claude.jsonl` summarises the saved results with no model at all.
 
+In **v0.30.0**, local attach, profiling and reply verification were sped up 2× to 8× across CSV, Parquet, JSONL and SQLite (with 100% output parity; see [v0.30.0 timings](bench/RESULTS.md#v0300-engine-profiling--verification-speedups-2026-12-07)):
+
+![Grimoire v0.30.0 engine and verification speedups compared to v0.29.0: 2.3x faster wide CSV attach, 2.8x faster Parquet attach and profile, 3.0x faster SQLite profile, 7.3x faster issues check, and 780x faster reply verification.](assets/screenshots/engine-perf.jpg)
+
 ## All features
 
 | | |
@@ -252,14 +256,14 @@ The model gets these tools: `grimoire_attach`, `grimoire_profile`, `grimoire_que
 - **Network:** none. Your model provider sees what the model sees, as with any Hermes tool.
 - **Shell commands, background processes, credentials and telemetry:** none.
 - **Hooks:** `pre_tool_call` (blocks raw reads of large data files), `pre_llm_call` (opens a named data file and adds its table and columns; the prediction prompt when that is on), `post_tool_call` (reads your answer to a prediction question), `transform_llm_output` (adds the check and, when on, the learning card), `pre_api_request` and `post_api_request` (keep the tool count and input token count of each model call in memory for `/grimoire`; no message content).
-- **Limits:** queries stop after 30 s; the chat's DuckDB may use half of your memory and the Data page's an eighth per file; results are capped at 200 rows; SQLite files over 2 GB are refused.
+- **Limits:** queries stop after 30 s; the chat's DuckDB may use half of your memory and the Data page's an eighth per file; results are capped at 200 rows and 2,000 characters per text cell; SQLite files over 2 GB are refused.
 
 ## Safety
 
 - Only one SELECT statement per query, decided by DuckDB's own parser.
 - The model can propose merging values, but only you can apply them (`/grimoire merges approve`).
-- Table, column and value names from a file reach the model marked as data, and long values are cut. A file can still contain text that tries to steer the model; review answers about files you did not create.
-- Security reviews: [first review](https://github.com/bettersandeep/grimoire/pull/18), [fixes from the second review and the Hermes security scan](https://github.com/bettersandeep/grimoire/pull/84).
+- Table, column and value names from a file reach the model marked as data, newlines are stripped from turn context, and long values are cut. A file can still contain text that tries to steer the model; review answers about files you did not create.
+- Security reviews: [first review](https://github.com/bettersandeep/grimoire/pull/18), [second review and Hermes security scan](https://github.com/bettersandeep/grimoire/pull/84), [v0.30.0 security & performance hardening](https://github.com/bettersandeep/grimoire/pull/110).
 
 ## Known limits
 
@@ -276,7 +280,7 @@ The model gets these tools: `grimoire_attach`, `grimoire_profile`, `grimoire_que
 ## Development
 
 ```sh
-python -I selftest.py                         # needs duckdb; runs the 23 tests in any folder
+python -I selftest.py                         # needs duckdb; runs the 25 tests in any folder
 python -m pytest                              # the same tests with pytest; the folder name must be a Python name
 hermes plugins validate . --install-deps
 ```
